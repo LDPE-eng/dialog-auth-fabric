@@ -6,13 +6,16 @@ import java.util.concurrent.ConcurrentHashMap;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.networking.v1.FabricServerConfigurationPacketListenerImpl;
 import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerConfigurationNetworking;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.ChatFormatting;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,6 +28,7 @@ public final class DialogAuth implements ModInitializer {
     private static AuthService service;
     private static ResetApiServer resetApiServer;
     private static VoidRescueService voidRescueService;
+    private static OfflineMentionService offlineMentionService;
     private static boolean onlineMode;
     private static boolean microsoftAuth;
     private static boolean companionAuthUi;
@@ -57,11 +61,51 @@ public final class DialogAuth implements ModInitializer {
         voidRescueService = new VoidRescueService(configDirectory.resolve("void-rescue.json"));
         ServerLifecycleEvents.SERVER_STARTED.register(voidRescueService::serverStarted);
         ServerLifecycleEvents.SERVER_STOPPED.register(voidRescueService::serverStopped);
-        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) ->
-                voidRescueService.onPlayerJoin(handler.getPlayer()));
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            ServerPlayer player = handler.getPlayer();
+            voidRescueService.onPlayerJoin(player);
+            if (offlineMentionService != null) {
+                String playerName = player.getGameProfile().name();
+                offlineMentionService.fetchUnreadCount(playerName, count -> server.execute(() -> {
+                    ServerPlayer onlinePlayer = server.getPlayerList().getPlayer(player.getUUID());
+                    if (onlinePlayer == null) return;
+                    String link = offlineMentionService.siteUrl();
+                    String suffix = link.isEmpty() ? "профиле на сайте." : link;
+                    onlinePlayer.sendSystemMessage(Component.literal(
+                            "[GANG] Пока вас не было, вас упомянули (" + count + "). Подробности в " + suffix)
+                            .withStyle(ChatFormatting.GOLD));
+                }));
+            }
+        });
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
                 voidRescueService.onPlayerDisconnect(handler.getPlayer()));
         AccountStore store = new AccountStore(configDirectory.resolve("accounts.json"));
+        if (!config.mentionsWebhookUrl().isEmpty() && !config.effectiveMentionsToken().isEmpty()) {
+            offlineMentionService = new OfflineMentionService(
+                    store,
+                    config.mentionsWebhookUrl(),
+                    config.effectiveMentionsToken(),
+                    config.mentionsSiteUrl());
+            ServerMessageEvents.CHAT_MESSAGE.register((chatMessage, senderPlayer, params) -> {
+                var server = senderPlayer.level().getServer();
+                if (server == null) return;
+                String senderName = senderPlayer.getGameProfile().name();
+                String content = chatMessage.signedContent();
+                offlineMentionService.dispatchOfflineMentions(
+                        senderName,
+                        content,
+                        recipient -> server.getPlayerList().getPlayerByName(recipient) != null,
+                        delivered -> server.execute(() -> {
+                            ServerPlayer onlineSender = server.getPlayerList().getPlayer(senderPlayer.getUUID());
+                            if (onlineSender == null) return;
+                            String names = String.join(", ", delivered);
+                            onlineSender.sendSystemMessage(Component.literal(
+                                    "[GANG] Игрок(и) " + names + " не в сети — уведомление отправлено на сайт.")
+                                    .withStyle(ChatFormatting.GRAY));
+                        }));
+            });
+            LOGGER.info("Offline @mention notifications enabled -> {}", config.mentionsWebhookUrl());
+        }
         service = new AuthService(store, new RateLimiter(System::nanoTime, 16384), 2, 32,
                 exception -> LOGGER.error("Authentication storage failure", exception),
                 onlineMode && !microsoftAuth, config.allowOfflineMode(), LOGGER::warn);
@@ -110,6 +154,7 @@ public final class DialogAuth implements ModInitializer {
         }
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (resetApiServer != null) resetApiServer.close();
+            if (offlineMentionService != null) offlineMentionService.close();
             service.close();
         }, "dialogauth-shutdown"));
         LOGGER.info("Dialog Auth initialized: 2 workers, queue 32, timeout 120s; PBKDF2-HMAC-SHA256; online-mode={}",

@@ -16,15 +16,21 @@ jobs:
           java-version: '25'
       - name: Build and test
         run: ./gradlew --no-daemon clean build generateModpack
+      - name: Read mod version
+        id: meta
+        run: |
+          MOD_VERSION=$(sed -n "s/^version = '\([^']*\)'/\1/p" build.gradle | head -n 1)
+          test -n "$MOD_VERSION"
+          echo "version=$MOD_VERSION" >> "$GITHUB_OUTPUT"
       - name: Upload server artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dialog-auth-server-1.6.0-mc26.1.2
-          path: build/libs/dialog-auth-1.6.0.jar
+          name: dialog-auth-server-${{ steps.meta.outputs.version }}-mc26.1.2
+          path: build/libs/dialog-auth-${{ steps.meta.outputs.version }}.jar
           if-no-files-found: error
       - name: Upload companion artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dialog-auth-companion-1.6.0-mc26.1.2
-          path: build/libs/dialog-auth-companion-1.6.0.jar
+          name: dialog-auth-companion-${{ steps.meta.outputs.version }}-mc26.1.2
+          path: build/libs/dialog-auth-companion-${{ steps.meta.outputs.version }}.jar
           if-no-files-found: error

@@ -21,7 +21,8 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
                                List<String> clientOptionalMods, boolean clientAutoDetect,
                                List<String> clientAutoExcludeMods, List<String> clientForceRequiredMods,
                                Map<String, String> clientRegistryNamespaceOverrides, String serverId,
-                               String modpackPrivateKey, String modpackPublicKey) {
+                               String modpackPrivateKey, String modpackPublicKey,
+                               String mentionsWebhookUrl, String mentionsWebhookToken, String mentionsSiteUrl) {
     private static final String DEFAULT_CONFIG = """
             # Dialog Auth offline-client support is disabled by default (fail closed).
             # WARNING: with online-mode=false and allow-offline-mode=true, Microsoft does not
@@ -48,6 +49,10 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
             reset-api-port=25578
             reset-api-token=
             reset-code-ttl-minutes=15
+            # Optional offline @mention webhook to gang-backend.
+            mentions-webhook-url=
+            mentions-webhook-token=
+            mentions-site-url=
             # Ready client distribution is opt-in until external files are configured.
             client-distribution-enabled=false
             auth-ui=vanilla
@@ -64,6 +69,10 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
             modpack-private-key=
             modpack-public-key=
             """;
+
+    public String effectiveMentionsToken() {
+        return !mentionsWebhookToken.isEmpty() ? mentionsWebhookToken : resetApiToken;
+    }
 
     public static DialogAuthConfig load(Path serverProperties, Path configFile) throws IOException {
         boolean onlineMode = readBoolean(serverProperties, "online-mode", true);
@@ -98,7 +107,10 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
                 readNamespaceOverrides(configFile),
                 readString(configFile, "server-id", ""),
                 readString(configFile, "modpack-private-key", ""),
-                readString(configFile, "modpack-public-key", ""));
+                readString(configFile, "modpack-public-key", ""),
+                readString(configFile, "mentions-webhook-url", ""),
+                readString(configFile, "mentions-webhook-token", ""),
+                readString(configFile, "mentions-site-url", ""));
         config.validate();
         return config;
     }
