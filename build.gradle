@@ -2,7 +2,7 @@ plugins {
     id 'net.fabricmc.fabric-loom' version '1.16-SNAPSHOT'
     id 'maven-publish'
 }
-version = '1.10.0'
+version = '1.11.0'
 group = 'ru.ldpe'
 base { archivesName = 'dialog-auth' }
 repositories {

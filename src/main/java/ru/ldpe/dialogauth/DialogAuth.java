@@ -29,6 +29,7 @@ public final class DialogAuth implements ModInitializer {
     private static ResetApiServer resetApiServer;
     private static VoidRescueService voidRescueService;
     private static OfflineMentionService offlineMentionService;
+    private static LocalReportService localReportService;
     private static boolean onlineMode;
     private static boolean microsoftAuth;
     private static boolean companionAuthUi;
@@ -86,25 +87,39 @@ public final class DialogAuth implements ModInitializer {
                     config.mentionsWebhookUrl(),
                     config.effectiveMentionsToken(),
                     config.mentionsSiteUrl());
+            LOGGER.info("Offline @mention notifications enabled -> {}", config.mentionsWebhookUrl());
+        }
+        if (!config.reportsWebhookUrl().isEmpty() && !config.effectiveMentionsToken().isEmpty()) {
+            localReportService = new LocalReportService(
+                    config.reportsWebhookUrl(),
+                    config.effectiveMentionsToken());
+            ReportCommand.register(store, localReportService);
+            LOGGER.info("Local /report system enabled -> {}", config.reportsWebhookUrl());
+        }
+        if (offlineMentionService != null || localReportService != null) {
             ServerMessageEvents.CHAT_MESSAGE.register((chatMessage, senderPlayer, params) -> {
                 var server = senderPlayer.level().getServer();
                 if (server == null) return;
                 String senderName = senderPlayer.getGameProfile().name();
                 String content = chatMessage.signedContent();
-                offlineMentionService.dispatchOfflineMentions(
-                        senderName,
-                        content,
-                        recipient -> server.getPlayerList().getPlayerByName(recipient) != null,
-                        delivered -> server.execute(() -> {
-                            ServerPlayer onlineSender = server.getPlayerList().getPlayer(senderPlayer.getUUID());
-                            if (onlineSender == null) return;
-                            String names = String.join(", ", delivered);
-                            onlineSender.sendSystemMessage(Component.literal(
-                                    "[GANG] Игрок(и) " + names + " не в сети — уведомление отправлено на сайт.")
-                                    .withStyle(ChatFormatting.GRAY));
-                        }));
+                if (localReportService != null) {
+                    localReportService.recordChatMessage(senderName, content);
+                }
+                if (offlineMentionService != null) {
+                    offlineMentionService.dispatchOfflineMentions(
+                            senderName,
+                            content,
+                            recipient -> server.getPlayerList().getPlayerByName(recipient) != null,
+                            delivered -> server.execute(() -> {
+                                ServerPlayer onlineSender = server.getPlayerList().getPlayer(senderPlayer.getUUID());
+                                if (onlineSender == null) return;
+                                String names = String.join(", ", delivered);
+                                onlineSender.sendSystemMessage(Component.literal(
+                                        "[GANG] Игрок(и) " + names + " не в сети — уведомление отправлено на сайт.")
+                                        .withStyle(ChatFormatting.GRAY));
+                            }));
+                }
             });
-            LOGGER.info("Offline @mention notifications enabled -> {}", config.mentionsWebhookUrl());
         }
         service = new AuthService(store, new RateLimiter(System::nanoTime, 16384), 2, 32,
                 exception -> LOGGER.error("Authentication storage failure", exception),
@@ -155,6 +170,7 @@ public final class DialogAuth implements ModInitializer {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (resetApiServer != null) resetApiServer.close();
             if (offlineMentionService != null) offlineMentionService.close();
+            if (localReportService != null) localReportService.close();
             service.close();
         }, "dialogauth-shutdown"));
         LOGGER.info("Dialog Auth initialized: 2 workers, queue 32, timeout 120s; PBKDF2-HMAC-SHA256; online-mode={}",

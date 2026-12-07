@@ -22,7 +22,8 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
                                List<String> clientAutoExcludeMods, List<String> clientForceRequiredMods,
                                Map<String, String> clientRegistryNamespaceOverrides, String serverId,
                                String modpackPrivateKey, String modpackPublicKey,
-                               String mentionsWebhookUrl, String mentionsWebhookToken, String mentionsSiteUrl) {
+                               String mentionsWebhookUrl, String mentionsWebhookToken, String mentionsSiteUrl,
+                               String reportsWebhookUrl) {
     private static final String DEFAULT_CONFIG = """
             # Dialog Auth offline-client support is disabled by default (fail closed).
             # WARNING: with online-mode=false and allow-offline-mode=true, Microsoft does not
@@ -49,10 +50,11 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
             reset-api-port=25578
             reset-api-token=
             reset-code-ttl-minutes=15
-            # Optional offline @mention webhook to gang-backend.
+            # Optional offline @mention and local /report webhooks to gang-backend.
             mentions-webhook-url=
             mentions-webhook-token=
             mentions-site-url=
+            reports-webhook-url=
             # Ready client distribution is opt-in until external files are configured.
             client-distribution-enabled=false
             auth-ui=vanilla
@@ -110,7 +112,8 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
                 readString(configFile, "modpack-public-key", ""),
                 readString(configFile, "mentions-webhook-url", ""),
                 readString(configFile, "mentions-webhook-token", ""),
-                readString(configFile, "mentions-site-url", ""));
+                readString(configFile, "mentions-site-url", ""),
+                readString(configFile, "reports-webhook-url", ""));
         config.validate();
         return config;
     }
