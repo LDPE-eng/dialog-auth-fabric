@@ -5,11 +5,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.networking.v1.FabricServerConfigurationPacketListenerImpl;
 import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerConfigurationNetworking;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.UUIDUtil;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,6 +24,7 @@ public final class DialogAuth implements ModInitializer {
     private static final Map<ServerConfigurationPacketListenerImpl, AuthTask> AUTH_TASKS = new ConcurrentHashMap<>();
     private static AuthService service;
     private static ResetApiServer resetApiServer;
+    private static VoidRescueService voidRescueService;
     private static boolean onlineMode;
     private static boolean microsoftAuth;
     private static boolean companionAuthUi;
@@ -49,12 +53,19 @@ public final class DialogAuth implements ModInitializer {
         } catch (Exception e) {
             throw new IllegalStateException("Could not load Dialog Auth configuration", e);
         }
-        generateClientDistribution(config);
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> generateClientDistribution(config));
+        voidRescueService = new VoidRescueService(configDirectory.resolve("void-rescue.json"));
+        ServerLifecycleEvents.SERVER_STARTED.register(voidRescueService::serverStarted);
+        ServerLifecycleEvents.SERVER_STOPPED.register(voidRescueService::serverStopped);
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) ->
+                voidRescueService.onPlayerJoin(handler.getPlayer()));
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
+                voidRescueService.onPlayerDisconnect(handler.getPlayer()));
         AccountStore store = new AccountStore(configDirectory.resolve("accounts.json"));
         service = new AuthService(store, new RateLimiter(System::nanoTime, 16384), 2, 32,
                 exception -> LOGGER.error("Authentication storage failure", exception),
                 onlineMode && !microsoftAuth, config.allowOfflineMode(), LOGGER::warn);
-        if (microsoftAuth) LOGGER.info("Hybrid authentication enabled: verified Microsoft profiles skip the password dialog");
+        if (microsoftAuth) LOGGER.info("Hybrid authentication enabled: first login and per-account 2FA still require Dialog Auth");
         if (!onlineMode || microsoftAuth) {
             if (encryptedOffline) {
                 LOGGER.warn("Offline authentication requires the companion mod and encrypted password responses");
@@ -66,7 +77,7 @@ public final class DialogAuth implements ModInitializer {
             }
         }
         registerCompanionGate();
-        registerAuthTasks();
+        registerAuthTasks(store);
         registerNetworkHandlers();
         CompletableFuture<Void> loaded = new CompletableFuture<>();
         service.initialize(() -> {
@@ -89,7 +100,8 @@ public final class DialogAuth implements ModInitializer {
                         java.time.Duration.ofMinutes(config.resetCodeTtlMinutes()), java.time.Clock.systemUTC());
                 resetCodes.load();
                 ResetCommand.register(store, resetCodes);
-                resetApiServer = new ResetApiServer(store, resetCodes, config.resetApiToken(), config.resetApiPort());
+                resetApiServer = new ResetApiServer(store, resetCodes, config.resetApiToken(), config.resetApiPort(),
+                        voidRescueService);
                 resetApiServer.start();
             } catch (Exception e) {
                 service.close();
@@ -125,25 +137,55 @@ public final class DialogAuth implements ModInitializer {
         });
     }
 
-    private static void registerAuthTasks() {
+    private static void registerAuthTasks(AccountStore store) {
         ServerConfigurationConnectionEvents.CONFIGURE.register((handler, server) -> {
             var profile = ((ServerConfigurationNetworkHandlerAccessorMixin) handler).dialogauth$getProfile();
-            if (isMicrosoftProfile(profile)) {
-                LOGGER.info("Player {} passed vanilla Microsoft authentication; server password skipped", profile.name());
-                return;
-            }
             var connection = ((ServerCommonNetworkHandlerAccessorMixin) handler).dialogauth$getConnection();
-            AuthTask task = new AuthTask(profile, connection, handler);
-            AUTH_TASKS.put(handler, task);
-            ((FabricServerConfigurationPacketListenerImpl) handler).addTask(task);
+            try {
+                boolean hasAccount = store.exists(profile.id(), profile.name(), true);
+                boolean isMs = isMicrosoftProfile(profile);
+                if (hasAccount && isMs) {
+                    AccountStore.AccountInfo account = store.findAccount(profile.id(), profile.name(), true).orElseThrow();
+                    if ("microsoft".equals(account.authMethod()) && !account.totpEnabled()) {
+                        if (!store.markLogin(profile.id(), profile.name(), true)) {
+                            throw new IllegalStateException("Account disappeared during login");
+                        }
+                        AuthEventLog.log(profile.name(), "login_success", AuthEventLog.remoteIp(connection), "microsoft");
+                        LOGGER.info("Player {} passed per-account Microsoft authentication", profile.name());
+                        return;
+                    }
+                    startAuthTask(profile, connection, handler,
+                            "microsoft".equals(account.authMethod()) && account.totpEnabled());
+                    return;
+                }
+                startAuthTask(profile, connection, handler, false);
+            } catch (Exception e) {
+                LOGGER.error("Could not prepare authentication for {}", profile.name(), e);
+                handler.disconnect(Component.literal("Ошибка хранилища авторизации. Обратитесь к администратору."));
+            }
         });
         ServerConfigurationConnectionEvents.DISCONNECT.register((handler, server) -> AUTH_TASKS.remove(handler));
+    }
+
+    private static void startAuthTask(com.mojang.authlib.GameProfile profile, net.minecraft.network.Connection connection,
+                                      ServerConfigurationPacketListenerImpl handler, boolean totpOnly) {
+        AuthTask task = new AuthTask(profile, connection, handler, totpOnly);
+        AUTH_TASKS.put(handler, task);
+        ((FabricServerConfigurationPacketListenerImpl) handler).addTask(task);
     }
 
     private static void registerNetworkHandlers() {
         ServerConfigurationNetworking.registerGlobalReceiver(DialogAuthPayloads.ClientHelloPayload.TYPE, (payload, context) -> {
             AuthTask task = authTask(context.packetListener());
             if (task != null) task.handleClientHello(payload);
+        });
+        ServerConfigurationNetworking.registerGlobalReceiver(DialogAuthPayloads.ClientEnableEncryptionPayload.TYPE, (payload, context) -> {
+            AuthTask task = authTask(context.packetListener());
+            if (task != null) task.handleClientEnableEncryption(payload);
+        });
+        ServerConfigurationNetworking.registerGlobalReceiver(DialogAuthPayloads.EncryptionReadyPayload.TYPE, (payload, context) -> {
+            AuthTask task = authTask(context.packetListener());
+            if (task != null) task.handleEncryptionReady(payload);
         });
         ServerConfigurationNetworking.registerGlobalReceiver(DialogAuthPayloads.ResponsePayload.TYPE, (payload, context) -> {
             AuthTask task = authTask(context.packetListener());

@@ -48,7 +48,51 @@ class AccountStoreTest {
                 """.formatted(uuid, encoded.saltBase64(), encoded.hashBase64()));
         AccountStore store = new AccountStore(file);
         store.load();
+        AccountStore.AccountInfo legacy = store.findAccount("Original").orElseThrow();
+        assertEquals("password", legacy.authMethod());
+        assertFalse(legacy.totpEnabled());
+        assertEquals("default", legacy.skinProvider());
+        assertEquals("", legacy.skinTarget());
+        assertEquals("classic", legacy.skinVariant());
         assertTrue(store.verify(uuid, "Original", "password".toCharArray(), () -> true));
+    }
+
+    @Test void optionalAuthAndSkinFieldsSurviveReloadAndPasswordChanges() throws Exception {
+        Path file = directory.resolve("accounts.json");
+        AccountStore store = new AccountStore(file);
+        store.register(uuid, "Alice", "secret123".toCharArray(), () -> true);
+        String secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        AccountStore.AccountInfo configured = store.updateAuthSettings(uuid, "microsoft", true, secret, false);
+        assertTrue(configured.totpEnabled());
+        store.updateSkin(uuid, "ely.by", "Alice_1", "slim");
+        assertTrue(store.resetPassword(uuid, "new-secret".toCharArray()));
+
+        AccountStore reloaded = new AccountStore(file);
+        reloaded.load();
+        AccountStore.AccountInfo account = reloaded.findAccount(uuid, "Alice", false).orElseThrow();
+        assertEquals("microsoft", account.authMethod());
+        assertTrue(account.totpEnabled());
+        assertEquals("ely.by", account.skinProvider());
+        assertEquals("Alice_1", account.skinTarget());
+        assertEquals("slim", account.skinVariant());
+        assertTrue(reloaded.checkPassword(uuid, "Alice", "new-secret".toCharArray(), false));
+        assertFalse(reloaded.checkPassword(uuid, "Alice", "secret123".toCharArray(), false));
+        assertTrue(reloaded.verifyTotp(uuid, "Alice",
+                TotpVerifier.generateCode(secret, java.time.Instant.now()), false));
+        reloaded.updateAuthSettings(uuid, null, false, null, false);
+        assertFalse(reloaded.findAccount("Alice").orElseThrow().totpEnabled());
+        assertThrows(IllegalArgumentException.class,
+                () -> reloaded.updateAuthSettings(uuid, null, true, null, false));
+    }
+
+    @Test void skinValidationRejectsMalformedAndInjectableValues() {
+        assertThrows(IllegalArgumentException.class, () -> AccountStore.validateSkin("mojang", "bad name", "classic"));
+        assertThrows(IllegalArgumentException.class, () -> AccountStore.validateSkin("default", "Notch", "classic"));
+        assertThrows(IllegalArgumentException.class,
+                () -> AccountStore.validateSkin("web", "http://example.com/skin.png", "classic"));
+        assertThrows(IllegalArgumentException.class,
+                () -> AccountStore.validateSkin("web", "https://example.com/skin.png;stop", "wide"));
+        AccountStore.validateSkin("web", "https://example.com/skin.png", "slim");
     }
 
     @Test void cancelledRegistrationDoesNotPersist() throws Exception {

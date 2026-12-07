@@ -3,7 +3,7 @@
   "id": "dialogauth-companion",
   "version": "${version}",
   "name": "Dialog Auth Companion",
-  "description": "Client-side encrypted login and signed modpack synchronization for Dialog Auth.",
+  "description": "Client-side encrypted login and signed automatic modpack synchronization for Dialog Auth.",
   "authors": ["LDPE"],
   "license": "CC0-1.0",
   "environment": "client",

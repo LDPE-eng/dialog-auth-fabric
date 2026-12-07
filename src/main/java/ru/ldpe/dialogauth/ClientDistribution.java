@@ -51,20 +51,30 @@ public final class ClientDistribution {
         if (!companion.id().equals("dialogauth-companion")) {
             throw new IOException("client-companion-jar must contain dialogauth-companion");
         }
-        if (!config.clientRequiredMods().contains(companion.id())) {
-            throw new IOException("dialogauth-companion must be in client-required-mods");
+        ClientModDetector.Result detection = ClientModDetector.detectFromFabric(config);
+        for (ClientModDetector.UnknownNamespace unknown : detection.unknownNamespaces()) {
+            DialogAuth.LOGGER.warn("Unknown custom registry namespace {} in {}; {}", unknown.namespace(),
+                    unknown.registry(), unknown.reason());
+        }
+        if (!detection.detectedMods().isEmpty()) {
+            DialogAuth.LOGGER.info("Auto-detected client-required mods: {}", detection.detectedMods());
         }
         List<ModSource> sources = new ArrayList<>();
         sources.add(new ModSource(companionJar, true));
         Set<String> added = new HashSet<>();
         added.add(companion.id());
-        for (String id : config.clientRequiredMods()) {
-            if (added.add(id)) sources.add(new ModSource(installedJar(loader, id, true), true));
+        for (String id : detection.requiredMods()) {
+            if (added.contains(id)) continue;
+            InstalledMod installed = installedMod(loader, id, true);
+            if (added.add(installed.id())) sources.add(new ModSource(installed.jar(), true));
         }
-        for (String id : config.clientOptionalMods()) {
-            if (added.add(id)) {
-                Path jar = installedJar(loader, id, false);
-                if (jar != null) sources.add(new ModSource(jar, false));
+        for (String id : detection.optionalMods()) {
+            if (added.contains(id)) continue;
+            InstalledMod installed = installedMod(loader, id, false);
+            if (installed == null) {
+                DialogAuth.LOGGER.info("Optional client mod is not installed; skipped: {}", id);
+            } else if (added.add(installed.id())) {
+                sources.add(new ModSource(installed.jar(), false));
             }
         }
         Path privateKey = configuredPath(gameDirectory, config.modpackPrivateKey());
@@ -79,17 +89,39 @@ public final class ClientDistribution {
         return path.isAbsolute() ? path : gameDirectory.resolve(path);
     }
 
-    private static Path installedJar(FabricLoader loader, String id, boolean required) throws IOException {
+    record InstalledMod(String id, Path jar) {}
+
+    static InstalledMod installedMod(FabricLoader loader, String id, boolean required) throws IOException {
         ModContainer container = loader.getModContainer(id).orElse(null);
         if (container == null) {
             if (required) throw new IOException("Required client mod is not installed on server: " + id);
             return null;
         }
-        for (Path path : container.getOrigin().getPaths()) {
-            if (Files.isRegularFile(path) && path.getFileName().toString().endsWith(".jar")) return path;
+        Set<String> ancestors = new HashSet<>();
+        while (container.getContainingMod().isPresent()) {
+            if (!ancestors.add(container.getMetadata().getId())) {
+                throw new IOException("Cyclic containing-mod relation for configured client mod: " + id);
+            }
+            container = container.getContainingMod().orElseThrow();
         }
-        if (required) throw new IOException("No production JAR for required client mod: " + id);
-        return null;
+        if (!ancestors.add(container.getMetadata().getId())) {
+            throw new IOException("Cyclic containing-mod relation for configured client mod: " + id);
+        }
+        String topLevelId = container.getMetadata().getId();
+        Path jar = null;
+        for (Path path : container.getOrigin().getPaths()) {
+            if (Files.isRegularFile(path) && path.getFileName().toString().endsWith(".jar")) {
+                jar = path;
+                break;
+            }
+        }
+        if (jar == null) throw new IOException("No production JAR for configured client mod: " + id);
+        ModEntry metadata = readMod(jar, required);
+        if (!metadata.id().equals(topLevelId)) {
+            throw new IOException("Top-level JAR metadata mismatch for " + id + ": expected " + topLevelId
+                    + " but " + jar + " contains " + metadata.id());
+        }
+        return new InstalledMod(topLevelId, jar);
     }
 
     public static List<ModEntry> generate(Request request) throws Exception {

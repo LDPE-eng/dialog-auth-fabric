@@ -41,6 +41,53 @@ class AuthCryptoTest {
                 () -> AuthCrypto.decrypt(serverKey, session, 0, encrypted.nonce(), encrypted.ciphertext()));
     }
 
+    @Test void sessionKeysAreIndependentDeterministicAndDomainSeparated() throws Exception {
+        var identity = AuthCrypto.generateEd25519();
+        var client = AuthCrypto.generateX25519();
+        var server = AuthCrypto.generateX25519();
+        UUID session = UUID.randomUUID();
+        byte[] clientNonce = AuthCrypto.randomBytes(32);
+        byte[] serverNonce = AuthCrypto.randomBytes(32);
+        byte[] clientPublic = client.getPublic().getEncoded();
+        byte[] serverPublic = server.getPublic().getEncoded();
+        byte[] identityPublic = identity.getPublic().getEncoded();
+
+        var clientKeys = AuthCrypto.deriveSessionKeys(client.getPrivate(), server.getPublic(), session,
+                clientNonce, serverNonce, clientPublic, serverPublic, identityPublic);
+        var serverKeys = AuthCrypto.deriveSessionKeys(server.getPrivate(), client.getPublic(), session,
+                clientNonce, serverNonce, clientPublic, serverPublic, identityPublic);
+
+        assertArrayEquals(clientKeys.transcript(), serverKeys.transcript());
+        assertArrayEquals(clientKeys.authKey().getEncoded(), serverKeys.authKey().getEncoded());
+        assertArrayEquals(clientKeys.transportKey().getEncoded(), serverKeys.transportKey().getEncoded());
+        assertEquals(32, clientKeys.authKey().getEncoded().length);
+        assertEquals(16, clientKeys.transportKey().getEncoded().length);
+        assertFalse(Arrays.equals(Arrays.copyOf(clientKeys.authKey().getEncoded(), 16),
+                clientKeys.transportKey().getEncoded()));
+        assertArrayEquals(clientKeys.authKey().getEncoded(), AuthCrypto.deriveKey(client.getPrivate(), server.getPublic(),
+                session, clientNonce, serverNonce, clientPublic, serverPublic, identityPublic).getEncoded());
+        assertArrayEquals(clientKeys.transportKey().getEncoded(), AuthCrypto.deriveTransportKey(client.getPrivate(),
+                server.getPublic(), session, clientNonce, serverNonce, clientPublic, serverPublic, identityPublic).getEncoded());
+
+        var differentSession = AuthCrypto.deriveSessionKeys(client.getPrivate(), server.getPublic(), UUID.randomUUID(),
+                clientNonce, serverNonce, clientPublic, serverPublic, identityPublic);
+        assertFalse(Arrays.equals(clientKeys.authKey().getEncoded(), differentSession.authKey().getEncoded()));
+        assertFalse(Arrays.equals(clientKeys.transportKey().getEncoded(), differentSession.transportKey().getEncoded()));
+        byte[] changedNonce = clientNonce.clone();
+        changedNonce[0] ^= 1;
+        var differentNonce = AuthCrypto.deriveSessionKeys(client.getPrivate(), server.getPublic(), session,
+                changedNonce, serverNonce, clientPublic, serverPublic, identityPublic);
+        assertFalse(Arrays.equals(clientKeys.authKey().getEncoded(), differentNonce.authKey().getEncoded()));
+        assertFalse(Arrays.equals(clientKeys.transportKey().getEncoded(), differentNonce.transportKey().getEncoded()));
+
+        byte[] mac = AuthCrypto.transportConfirmMac(clientKeys.transportKey(), "client-enable", clientKeys.transcript());
+        assertTrue(AuthCrypto.verifyMac(mac,
+                AuthCrypto.transportConfirmMac(serverKeys.transportKey(), "client-enable", serverKeys.transcript())));
+        byte[] tampered = mac.clone();
+        tampered[0] ^= 1;
+        assertFalse(AuthCrypto.verifyMac(mac, tampered));
+    }
+
     @Test void serverSessionRejectsReplayAndWrongSequence() throws Exception {
         var identity = new DialogAuthIdentity(directory);
         UUID session = UUID.randomUUID();

@@ -49,7 +49,15 @@ public final class AuthService implements AutoCloseable {
     }
 
     public Session session(UUID uuid, String username, String ip, Transport transport) {
-        return new Session(uuid, username, ip, transport);
+        return new Session(uuid, username, ip, transport, false, false);
+    }
+
+    public Session session(UUID uuid, String username, String ip, Transport transport, boolean verifiedMicrosoft) {
+        return new Session(uuid, username, ip, transport, false, verifiedMicrosoft);
+    }
+
+    public Session totpSession(UUID uuid, String username, String ip, Transport transport) {
+        return new Session(uuid, username, ip, transport, true, true);
     }
 
     public void initialize(Runnable initialization) {
@@ -66,11 +74,12 @@ public final class AuthService implements AutoCloseable {
         Runnable schedule(Duration delay, Runnable action);
         boolean isOpen();
         void dialog(boolean registering, String error);
+        default void totpDialog(String error) { dialog(false, error); }
         void success();
         void disconnect(String reason);
     }
 
-    public enum State { NEW, READY, BUSY, COMPLETE, CLOSED }
+    public enum State { NEW, READY, BUSY, AWAITING_TOTP, COMPLETE, CLOSED }
 
     public final class Session {
         private final UUID uuid;
@@ -78,18 +87,24 @@ public final class AuthService implements AutoCloseable {
         private final String ip;
         private final Transport transport;
         private final boolean registering;
+        private final boolean totpOnly;
+        private final boolean verifiedMicrosoft;
         private final String principal;
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private State state = State.NEW;
+        private boolean totpAttempted;
         private Runnable cancelTimeout = () -> {};
 
-        private Session(UUID uuid, String username, String ip, Transport transport) {
+        private Session(UUID uuid, String username, String ip, Transport transport, boolean totpOnly,
+                        boolean verifiedMicrosoft) {
             this.uuid = uuid;
             this.username = username;
             this.ip = ip;
             this.transport = transport;
+            this.totpOnly = totpOnly;
+            this.verifiedMicrosoft = verifiedMicrosoft;
             principal = offlineMode ? "name:" + username.toLowerCase(Locale.ROOT) : "uuid:" + uuid;
-            registering = !accounts.exists(uuid, username, offlineMode);
+            registering = !totpOnly && !accounts.exists(uuid, username, offlineMode);
         }
 
         public State state() { return state; }
@@ -101,7 +116,7 @@ public final class AuthService implements AutoCloseable {
         public void start(boolean showDialog) {
             if (state != State.NEW) return;
             if (!transport.isOpen()) { close(); return; }
-            if (offlineMode && !allowOfflineMode) {
+            if (offlineMode && !allowOfflineMode && !verifiedMicrosoft) {
                 warnings.accept("Blocked offline-mode authentication for " + username + " (" + uuid
                         + "): allow-offline-mode=false");
                 disconnect("Сервер работает в offline-mode, но поддержка offline-клиентов отключена. "
@@ -114,17 +129,23 @@ public final class AuthService implements AutoCloseable {
         }
 
         public void showDialog() {
-            if (state == State.READY && transport.isOpen()) transport.dialog(registering, "");
+            if (state != State.READY || !transport.isOpen()) return;
+            if (totpOnly) {
+                state = State.AWAITING_TOTP;
+                transport.totpDialog("");
+            } else {
+                transport.dialog(registering, "");
+            }
         }
 
         public void submit(String password, String confirmation) {
-            if (state != State.READY) return;
-            if (!transport.isOpen()) { close(); return; }
-            long delay = limiter.acquire(principal, ip);
-            if (delay > 0) {
-                disconnect("Слишком частые попытки. Повторите через " + ((delay + 999) / 1000) + " сек.");
+            if (state == State.AWAITING_TOTP) {
+                submitTotp(password);
                 return;
             }
+            if (state != State.READY) return;
+            if (!transport.isOpen()) { close(); return; }
+            if (!acquireRateLimit()) return;
             if (password.length() < 8 || password.length() > 128) {
                 transport.dialog(registering, "Пароль должен содержать от 8 до 128 символов.");
                 return;
@@ -149,6 +170,14 @@ public final class AuthService implements AutoCloseable {
             }
         }
 
+        private boolean acquireRateLimit() {
+            long delay = limiter.acquire(principal, ip);
+            if (delay <= 0) return true;
+            AuthEventLog.log(username, "rejected_rate_limit", ip, "retry_after_ms=" + delay);
+            disconnect("Слишком частые попытки. Повторите через " + ((delay + 999) / 1000) + " сек.");
+            return false;
+        }
+
         private void compute(char[] secret) {
             Outcome outcome = Outcome.CANCELLED;
             try {
@@ -156,11 +185,23 @@ public final class AuthService implements AutoCloseable {
                     if (registering) {
                         accounts.register(uuid, username, secret, offlineMode, () -> !cancelled.get());
                         outcome = Outcome.SUCCESS;
-                    } else if (accounts.verify(uuid, username, secret, offlineMode, () -> !cancelled.get())) {
-                        outcome = Outcome.SUCCESS;
                     } else {
-                        limiter.failed(principal, ip);
-                        outcome = Outcome.WRONG_PASSWORD;
+                        AccountStore store = accounts instanceof AccountStore accountStore ? accountStore : null;
+                        boolean verified = store != null
+                                ? store.checkPassword(uuid, username, secret, offlineMode)
+                                : accounts.verify(uuid, username, secret, offlineMode, () -> !cancelled.get());
+                        if (!verified) {
+                            limiter.failed(principal, ip);
+                            outcome = Outcome.WRONG_PASSWORD;
+                        } else if (store != null && store.totpSecret(uuid, username, offlineMode) != null) {
+                            outcome = Outcome.TOTP_REQUIRED;
+                        } else {
+                            if (store != null && !store.markLogin(uuid, username, offlineMode)) {
+                                outcome = Outcome.ERROR;
+                            } else {
+                                outcome = Outcome.SUCCESS;
+                            }
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -178,22 +219,78 @@ public final class AuthService implements AutoCloseable {
             }
         }
 
+        private void submitTotp(String code) {
+            if (!transport.isOpen()) { close(); return; }
+            if ((totpOnly || totpAttempted) && !acquireRateLimit()) return;
+            totpAttempted = true;
+            if (!inFlight.add(principal)) {
+                disconnect("Для этого аккаунта уже выполняется проверка. Повторите позже.");
+                return;
+            }
+            state = State.BUSY;
+            try {
+                workers.execute(() -> computeTotp(code));
+            } catch (RejectedExecutionException e) {
+                inFlight.remove(principal);
+                disconnect("Сервис авторизации занят. Повторите позже.");
+            }
+        }
+
+        private void computeTotp(String code) {
+            Outcome outcome = Outcome.CANCELLED;
+            try {
+                if (!cancelled.get()) {
+                    if (accounts instanceof AccountStore store
+                            && store.verifyTotp(uuid, username, code, offlineMode)) {
+                        outcome = store.markLogin(uuid, username, offlineMode) ? Outcome.SUCCESS : Outcome.ERROR;
+                    } else {
+                        limiter.failed(principal, ip);
+                        outcome = Outcome.WRONG_TOTP;
+                    }
+                }
+            } catch (Exception e) {
+                errors.accept(e);
+                outcome = Outcome.ERROR;
+            } finally {
+                inFlight.remove(principal);
+            }
+            Outcome result = outcome;
+            try {
+                transport.execute(() -> complete(result));
+            } catch (RejectedExecutionException e) {
+                cancelled.set(true);
+            }
+        }
+
         private void complete(Outcome outcome) {
             if (state != State.BUSY || cancelled.get()) return;
             if (!transport.isOpen()) { close(); return; }
             switch (outcome) {
-                case SUCCESS -> {
-                    state = State.COMPLETE;
-                    cancelTimeout.run();
-                    transport.success();
+                case SUCCESS -> completeSuccess(registering ? "registration" : totpOnly ? "microsoft_totp" : "password");
+                case TOTP_REQUIRED -> {
+                    state = State.AWAITING_TOTP;
+                    transport.totpDialog("");
                 }
                 case WRONG_PASSWORD -> {
                     state = State.READY;
+                    AuthEventLog.log(username, "login_failed", ip, "invalid_password");
                     transport.dialog(registering, "Неверный пароль. Подождите перед следующей попыткой.");
+                }
+                case WRONG_TOTP -> {
+                    state = State.AWAITING_TOTP;
+                    AuthEventLog.log(username, "totp_failed", ip, "invalid_totp");
+                    transport.totpDialog("Неверный код. Подождите перед следующей попыткой.");
                 }
                 case ERROR -> disconnect("Ошибка хранилища авторизации. Обратитесь к администратору.");
                 case CANCELLED -> close();
             }
+        }
+
+        private void completeSuccess(String detail) {
+            state = State.COMPLETE;
+            cancelTimeout.run();
+            AuthEventLog.log(username, registering ? "register_success" : "login_success", ip, detail);
+            transport.success();
         }
 
         private void disconnect(String reason) {
@@ -209,5 +306,5 @@ public final class AuthService implements AutoCloseable {
         }
     }
 
-    private enum Outcome { SUCCESS, WRONG_PASSWORD, ERROR, CANCELLED }
+    private enum Outcome { SUCCESS, TOTP_REQUIRED, WRONG_PASSWORD, WRONG_TOTP, ERROR, CANCELLED }
 }

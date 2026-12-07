@@ -19,12 +19,15 @@ public final class DialogAuthPayloads {
         PayloadTypeRegistry.clientboundConfiguration().register(ChallengePayload.TYPE, ChallengePayload.CODEC);
         PayloadTypeRegistry.clientboundConfiguration().register(AuthFormPayload.TYPE, AuthFormPayload.CODEC);
         PayloadTypeRegistry.clientboundConfiguration().register(ServerHelloPayload.TYPE, ServerHelloPayload.CODEC);
+        PayloadTypeRegistry.clientboundConfiguration().register(ServerEnableEncryptionPayload.TYPE, ServerEnableEncryptionPayload.CODEC);
         PayloadTypeRegistry.serverboundConfiguration().register(ClientHelloPayload.TYPE, ClientHelloPayload.CODEC);
+        PayloadTypeRegistry.serverboundConfiguration().register(ClientEnableEncryptionPayload.TYPE, ClientEnableEncryptionPayload.CODEC);
+        PayloadTypeRegistry.serverboundConfiguration().register(EncryptionReadyPayload.TYPE, EncryptionReadyPayload.CODEC);
         PayloadTypeRegistry.serverboundConfiguration().register(ResponsePayload.TYPE, ResponsePayload.CODEC);
     }
 
     public record ChallengePayload(UUID sessionId, int protocolVersion, String serverId) implements CustomPacketPayload {
-        public static final int PROTOCOL_VERSION = 1;
+        public static final int PROTOCOL_VERSION = 2;
         public static final Type<ChallengePayload> TYPE = new Type<>(Identifier.fromNamespaceAndPath("dialogauth", "challenge"));
         public static final StreamCodec<FriendlyByteBuf, ChallengePayload> CODEC = StreamCodec.ofMember(ChallengePayload::write, ChallengePayload::new);
         public ChallengePayload(UUID sessionId) { this(sessionId, PROTOCOL_VERSION, ""); }
@@ -74,6 +77,36 @@ public final class DialogAuthPayloads {
             buf.writeByteArray(signature);
         }
         public Type<ServerHelloPayload> type() { return TYPE; }
+    }
+
+    public record ClientEnableEncryptionPayload(UUID sessionId, byte[] mac) implements CustomPacketPayload {
+        public static final Type<ClientEnableEncryptionPayload> TYPE = new Type<>(
+                Identifier.fromNamespaceAndPath("dialogauth", "client_enable_encryption"));
+        public static final StreamCodec<FriendlyByteBuf, ClientEnableEncryptionPayload> CODEC =
+                StreamCodec.ofMember(ClientEnableEncryptionPayload::write, ClientEnableEncryptionPayload::new);
+        public ClientEnableEncryptionPayload(FriendlyByteBuf buf) { this(buf.readUUID(), buf.readByteArray()); }
+        private void write(FriendlyByteBuf buf) { buf.writeUUID(sessionId); buf.writeByteArray(mac); }
+        public Type<ClientEnableEncryptionPayload> type() { return TYPE; }
+    }
+
+    public record ServerEnableEncryptionPayload(UUID sessionId, byte[] mac) implements CustomPacketPayload {
+        public static final Type<ServerEnableEncryptionPayload> TYPE = new Type<>(
+                Identifier.fromNamespaceAndPath("dialogauth", "server_enable_encryption"));
+        public static final StreamCodec<FriendlyByteBuf, ServerEnableEncryptionPayload> CODEC =
+                StreamCodec.ofMember(ServerEnableEncryptionPayload::write, ServerEnableEncryptionPayload::new);
+        public ServerEnableEncryptionPayload(FriendlyByteBuf buf) { this(buf.readUUID(), buf.readByteArray()); }
+        private void write(FriendlyByteBuf buf) { buf.writeUUID(sessionId); buf.writeByteArray(mac); }
+        public Type<ServerEnableEncryptionPayload> type() { return TYPE; }
+    }
+
+    public record EncryptionReadyPayload(UUID sessionId, byte[] mac) implements CustomPacketPayload {
+        public static final Type<EncryptionReadyPayload> TYPE = new Type<>(
+                Identifier.fromNamespaceAndPath("dialogauth", "encryption_ready"));
+        public static final StreamCodec<FriendlyByteBuf, EncryptionReadyPayload> CODEC =
+                StreamCodec.ofMember(EncryptionReadyPayload::write, EncryptionReadyPayload::new);
+        public EncryptionReadyPayload(FriendlyByteBuf buf) { this(buf.readUUID(), buf.readByteArray()); }
+        private void write(FriendlyByteBuf buf) { buf.writeUUID(sessionId); buf.writeByteArray(mac); }
+        public Type<EncryptionReadyPayload> type() { return TYPE; }
     }
 
     public record ResponsePayload(UUID sessionId, int sequence, byte[] nonce, byte[] ciphertext) implements CustomPacketPayload {

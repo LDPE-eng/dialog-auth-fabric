@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "dialogauth_fixture",
+  "version": "1.0.0",
+  "name": "Dialog Auth Late Content Fixture",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["ru.ldpe.dialogauth.fixture.LateContentMod"]
+  },
+  "custom": {
+    "dialogauth:registry-namespaces": ["dialogauth_fixture_legacy"]
+  },
+  "depends": {
+    "minecraft": ">=26.1 <26.2",
+    "java": ">=25",
+    "fabric-api": ">=0.155.3+26.1.2"
+  }
+}

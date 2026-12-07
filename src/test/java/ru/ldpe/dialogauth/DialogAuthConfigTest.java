@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -117,7 +118,46 @@ class DialogAuthConfigTest {
         assertThrows(IOException.class, () -> DialogAuthConfig.load(directory.resolve("server.properties"), config));
         Files.writeString(config, "client-required-mods=voicechat\nclient-optional-mods=voicechat\n");
         assertThrows(IOException.class, () -> DialogAuthConfig.load(directory.resolve("server.properties"), config));
+        Files.writeString(config, "client-force-required-mods=voicechat\nclient-optional-mods=voicechat\n");
+        assertThrows(IOException.class, () -> DialogAuthConfig.load(directory.resolve("server.properties"), config));
         Files.writeString(config, "server-id=../../bad\n");
         assertThrows(IOException.class, () -> DialogAuthConfig.load(directory.resolve("server.properties"), config));
+    }
+
+    @Test void autoDetectionDefaultsAndNewOptionsAreWrittenAndRead() throws Exception {
+        Path server = directory.resolve("server.properties");
+        Path config = directory.resolve("config.properties");
+        DialogAuthConfig defaults = DialogAuthConfig.load(server, config);
+        assertTrue(defaults.clientAutoDetect());
+        assertTrue(defaults.clientAutoExcludeMods().isEmpty());
+        assertTrue(defaults.clientForceRequiredMods().isEmpty());
+        assertTrue(defaults.clientRegistryNamespaceOverrides().isEmpty());
+        String text = Files.readString(config);
+        assertTrue(text.contains("client-auto-detect=true"));
+        assertTrue(text.contains("client-auto-exclude-mods="));
+        assertTrue(text.contains("client-force-required-mods="));
+        assertTrue(text.contains("client-registry-namespace-overrides="));
+
+        Files.writeString(config, "client-auto-detect=false\nclient-auto-exclude-mods=visuals, serverutils\n"
+                + "client-force-required-mods=contentmod\n"
+                + "client-registry-namespace-overrides=legacyns=actualmod, otherns=othermod\n");
+        DialogAuthConfig loaded = DialogAuthConfig.load(server, config);
+        assertFalse(loaded.clientAutoDetect());
+        assertEquals(List.of("visuals", "serverutils"), loaded.clientAutoExcludeMods());
+        assertEquals(List.of("contentmod"), loaded.clientForceRequiredMods());
+        assertEquals("actualmod", loaded.clientRegistryNamespaceOverrides().get("legacyns"));
+        assertEquals("othermod", loaded.clientRegistryNamespaceOverrides().get("otherns"));
+    }
+
+    @Test void rejectsInvalidNamespaceOverridesAndOptionalCompanion() throws Exception {
+        Path server = directory.resolve("server.properties");
+        Path config = directory.resolve("config.properties");
+        for (String value : List.of("missing-separator", "=mod", "ns=", "Upper=mod", "minecraft=mod",
+                "ns=dialogauth", "ns=mod,ns=other")) {
+            Files.writeString(config, "client-registry-namespace-overrides=" + value + "\n");
+            assertThrows(IOException.class, () -> DialogAuthConfig.load(server, config), value);
+        }
+        Files.writeString(config, "client-optional-mods=dialogauth-companion\n");
+        assertThrows(IOException.class, () -> DialogAuthConfig.load(server, config));
     }
 }

@@ -6,7 +6,9 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 
 public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boolean requireEncryptedAuth,
@@ -16,7 +18,9 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
                                boolean resetApiEnabled, int resetApiPort, String resetApiToken,
                                int resetCodeTtlMinutes, boolean clientDistributionEnabled,
                                String authUi, String clientCompanionJar, List<String> clientRequiredMods,
-                               List<String> clientOptionalMods, String serverId,
+                               List<String> clientOptionalMods, boolean clientAutoDetect,
+                               List<String> clientAutoExcludeMods, List<String> clientForceRequiredMods,
+                               Map<String, String> clientRegistryNamespaceOverrides, String serverId,
                                String modpackPrivateKey, String modpackPublicKey) {
     private static final String DEFAULT_CONFIG = """
             # Dialog Auth offline-client support is disabled by default (fail closed).
@@ -29,14 +33,14 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
             # Download link shown to players who join without the companion mod.
             # Leave empty to hide the link.
             client-download-url=
-            # Directory where dialog-auth-client.zip is written at startup.
+            # Directory where dialog-auth-client.zip is written at server starting.
             # Relative paths are resolved against the server directory.
             client-kit-path=client-kit
             # Optional public modpack sync settings. If both are set, the generated
             # dialog-auth-client.zip includes config/dialogauth/modpack.properties.
             client-modpack-manifest-url=
             client-modpack-servers=
-            # Let verified Microsoft profiles skip the server password dialog.
+            # Enable hybrid Microsoft/offline authentication. Microsoft-only sign-in is per-account.
             microsoft-auth=false
             microsoft-profile-url=https://api.mojang.com/users/profiles/minecraft/
             # Localhost API used by the password-reset website. Requires a long random token.
@@ -50,6 +54,12 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
             client-companion-jar=
             client-required-mods=fabric-api,dialogauth-companion
             client-optional-mods=
+            # Detect mods with custom entries in synchronized built-in registries after mod init.
+            client-auto-detect=true
+            client-auto-exclude-mods=
+            client-force-required-mods=
+            # Explicit namespace=mod-id mappings, for example: legacyns=actualmod
+            client-registry-namespace-overrides=
             server-id=
             modpack-private-key=
             modpack-public-key=
@@ -82,6 +92,10 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
                 readString(configFile, "client-companion-jar", ""),
                 readList(configFile, "client-required-mods", "fabric-api,dialogauth-companion"),
                 readList(configFile, "client-optional-mods", ""),
+                readBoolean(configFile, "client-auto-detect", true),
+                readList(configFile, "client-auto-exclude-mods", ""),
+                readList(configFile, "client-force-required-mods", ""),
+                readNamespaceOverrides(configFile),
                 readString(configFile, "server-id", ""),
                 readString(configFile, "modpack-private-key", ""),
                 readString(configFile, "modpack-public-key", ""));
@@ -120,8 +134,20 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
         }
         for (String id : clientRequiredMods) validateModId(id);
         for (String id : clientOptionalMods) validateModId(id);
+        for (String id : clientAutoExcludeMods) validateModId(id);
+        for (String id : clientForceRequiredMods) validateModId(id);
         for (String id : clientRequiredMods) {
             if (clientOptionalMods.contains(id)) throw new IOException("Mod is both required and optional: " + id);
+        }
+        for (String id : clientForceRequiredMods) {
+            if (clientOptionalMods.contains(id)) throw new IOException("Mod is both force-required and optional: " + id);
+        }
+        if (clientOptionalMods.contains("dialogauth-companion")) {
+            throw new IOException("dialogauth-companion is always required");
+        }
+        for (Map.Entry<String, String> entry : clientRegistryNamespaceOverrides.entrySet()) {
+            validateNamespace(entry.getKey());
+            validateModId(entry.getValue());
         }
         if (!serverId.isEmpty() && !serverId.matches("[a-z0-9][a-z0-9._-]{0,63}")) {
             throw new IOException("server-id must be a stable lowercase identifier");
@@ -142,10 +168,36 @@ public record DialogAuthConfig(boolean onlineMode, boolean allowOfflineMode, boo
         }
     }
 
+    private static void validateNamespace(String namespace) throws IOException {
+        if (!namespace.matches("[a-z0-9._-]+") || namespace.equals("minecraft") || namespace.equals("brigadier")) {
+            throw new IOException("Invalid or vanilla registry namespace override: " + namespace);
+        }
+    }
+
     private static List<String> readList(Path file, String key, String defaultValue) throws IOException {
         String value = readString(file, key, defaultValue);
         if (value.isEmpty()) return List.of();
         return List.of(value.split("\\s*,\\s*"));
+    }
+
+    private static Map<String, String> readNamespaceOverrides(Path file) throws IOException {
+        String value = readString(file, "client-registry-namespace-overrides", "");
+        if (value.isEmpty()) return Map.of();
+        Map<String, String> mappings = new LinkedHashMap<>();
+        for (String mapping : value.split("\\s*,\\s*")) {
+            int separator = mapping.indexOf('=');
+            if (separator <= 0 || separator != mapping.lastIndexOf('=') || separator == mapping.length() - 1) {
+                throw new IOException("client-registry-namespace-overrides entries must use namespace=mod-id");
+            }
+            String namespace = mapping.substring(0, separator).trim();
+            String modId = mapping.substring(separator + 1).trim();
+            validateNamespace(namespace);
+            validateModId(modId);
+            if (mappings.putIfAbsent(namespace, modId) != null) {
+                throw new IOException("Duplicate registry namespace override: " + namespace);
+            }
+        }
+        return Map.copyOf(mappings);
     }
 
     private static int readInt(Path file, String key, int defaultValue, int minimum, int maximum) throws IOException {

@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -19,6 +20,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
@@ -30,6 +32,10 @@ public final class AccountStore implements AuthBackend {
     public AccountStore(Path file) {
         this.file = file.toAbsolutePath();
     }
+
+    public record AccountInfo(UUID uuid, String username, String authMethod, boolean totpEnabled,
+                              String createdAt, String lastLogin, String skinProvider, String skinTarget,
+                              String skinVariant) {}
 
     public synchronized void load() throws IOException {
         if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return;
@@ -49,6 +55,11 @@ public final class AccountStore implements AuthBackend {
                         || Base64.getDecoder().decode(record.hash).length != 32) {
                     throw new IOException("Invalid account record for " + uuid);
                 }
+                if (!record.authMethod.equals("password") && !record.authMethod.equals("microsoft")) {
+                    throw new IOException("Invalid auth method for " + uuid);
+                }
+                if (record.totpSecret != null) TotpVerifier.normalizeSecret(record.totpSecret);
+                validateSkin(record.skinProvider, record.skinTarget, record.skinVariant);
                 loaded.put(uuid, record);
             }
             restrict(file);
@@ -81,7 +92,7 @@ public final class AccountStore implements AuthBackend {
         var encoded = PasswordHasher.hash(password);
         String now = Instant.now().toString();
         AccountRecord record = new AccountRecord(username, encoded.saltBase64(), encoded.hashBase64(),
-                encoded.iterations(), now, now);
+                encoded.iterations(), now, now, null, null, null, null, null);
         synchronized (this) {
             if (!active.getAsBoolean()) return;
             if (exists(uuid, username, offlineMode)) throw new IllegalStateException("Account already registered");
@@ -98,24 +109,50 @@ public final class AccountStore implements AuthBackend {
     @Override
     public boolean verify(UUID uuid, String username, char[] password, boolean offlineMode,
                           BooleanSupplier active) throws IOException, GeneralSecurityException {
-        UUID accountId = uuid;
-        AccountRecord record = accounts.get(accountId);
-        boolean nameFallback = false;
-        if (record == null && offlineMode) {
-            var match = findByUsername(username);
-            if (match == null) return false;
-            accountId = match.getKey();
-            record = match.getValue();
-            nameFallback = true;
-        }
-        if (record == null || !PasswordHasher.verify(password,
-                new PasswordHasher.EncodedPassword(record.salt, record.hash, record.iterations))) return false;
+        var match = findRecord(uuid, username, offlineMode);
+        if (match == null || !matches(match.getValue(), password)) return false;
         synchronized (this) {
             if (!active.getAsBoolean()) return false;
-            commit(accountId, new AccountRecord(nameFallback ? record.username : username,
-                    record.salt, record.hash, record.iterations, record.createdAt, Instant.now().toString()));
+            AccountRecord record = match.getValue();
+            String storedUsername = match.getKey().equals(uuid) ? username : record.username;
+            commit(match.getKey(), record.withLogin(storedUsername, Instant.now().toString()));
         }
         return true;
+    }
+
+    public boolean checkPassword(UUID uuid, String username, char[] password, boolean offlineMode)
+            throws IOException, GeneralSecurityException {
+        var match = findRecord(uuid, username, offlineMode);
+        return match != null && matches(match.getValue(), password);
+    }
+
+    public boolean verifyTotp(UUID uuid, String username, String code, boolean offlineMode) throws IOException {
+        var match = findRecord(uuid, username, offlineMode);
+        return match != null && match.getValue().totpSecret != null
+                && TotpVerifier.verify(match.getValue().totpSecret, code);
+    }
+
+    String totpSecret(UUID uuid, String username, boolean offlineMode) throws IOException {
+        var match = findRecord(uuid, username, offlineMode);
+        return match == null ? null : match.getValue().totpSecret;
+    }
+
+    public synchronized boolean markLogin(UUID uuid, String username, boolean offlineMode) throws IOException {
+        var match = findRecord(uuid, username, offlineMode);
+        if (match == null) return false;
+        String storedUsername = match.getKey().equals(uuid) ? username : match.getValue().username;
+        commit(match.getKey(), match.getValue().withLogin(storedUsername, Instant.now().toString()));
+        return true;
+    }
+
+    public Optional<AccountInfo> findAccount(String username) throws IOException {
+        var match = findByUsername(username);
+        return match == null ? Optional.empty() : Optional.of(info(match.getKey(), match.getValue()));
+    }
+
+    public Optional<AccountInfo> findAccount(UUID uuid, String username, boolean offlineMode) throws IOException {
+        var match = findRecord(uuid, username, offlineMode);
+        return match == null ? Optional.empty() : Optional.of(info(match.getKey(), match.getValue()));
     }
 
     public java.util.Optional<UUID> findUuidByUsername(String username) throws IOException {
@@ -127,14 +164,95 @@ public final class AccountStore implements AuthBackend {
         AccountRecord record = accounts.get(uuid);
         if (record == null) return false;
         var encoded = PasswordHasher.hash(password);
-        commit(uuid, new AccountRecord(record.username, encoded.saltBase64(), encoded.hashBase64(),
-                encoded.iterations(), record.createdAt, record.lastLogin));
+        commit(uuid, record.withPassword(encoded));
         return true;
+    }
+
+    public synchronized boolean changePassword(UUID uuid, String username, char[] currentPassword, char[] newPassword)
+            throws IOException, GeneralSecurityException {
+        AccountRecord record = accounts.get(uuid);
+        if (record == null || newPassword.length < 8 || newPassword.length > 128 || !matches(record, currentPassword)) {
+            return false;
+        }
+        commit(uuid, record.withPassword(PasswordHasher.hash(newPassword)));
+        return true;
+    }
+
+    public synchronized AccountInfo updateAuthSettings(UUID uuid, String authMethod, Boolean totpEnabled,
+                                                       String totpSecret, boolean clearTotp) throws IOException {
+        AccountRecord record = accounts.get(uuid);
+        if (record == null) throw new IllegalArgumentException("account_not_found");
+        String updatedMethod = authMethod == null ? record.authMethod : authMethod;
+        if (!updatedMethod.equals("password") && !updatedMethod.equals("microsoft")) {
+            throw new IllegalArgumentException("invalid_auth_method");
+        }
+        String updatedSecret = record.totpSecret;
+        if (clearTotp || Boolean.FALSE.equals(totpEnabled)) {
+            updatedSecret = null;
+        } else if (totpSecret != null) {
+            updatedSecret = totpSecret.isBlank() ? null : TotpVerifier.normalizeSecret(totpSecret);
+        }
+        if (Boolean.TRUE.equals(totpEnabled) && updatedSecret == null) {
+            throw new IllegalArgumentException("totp_secret_required");
+        }
+        AccountRecord updated = record.withAuth(updatedMethod, updatedSecret);
+        commit(uuid, updated);
+        return info(uuid, updated);
+    }
+
+    public synchronized AccountInfo updateSkin(UUID uuid, String provider, String target, String variant)
+            throws IOException {
+        AccountRecord record = accounts.get(uuid);
+        if (record == null) throw new IllegalArgumentException("account_not_found");
+        String normalizedVariant = variant == null || variant.isBlank() ? "classic" : variant;
+        String normalizedTarget = target == null ? "" : target;
+        validateSkin(provider, normalizedTarget, normalizedVariant);
+        AccountRecord updated = record.withSkin(provider, normalizedTarget, normalizedVariant);
+        commit(uuid, updated);
+        return info(uuid, updated);
+    }
+
+    public static void validateSkin(String provider, String target, String variant) {
+        if (provider == null || target == null || variant == null) throw new IllegalArgumentException("invalid_skin");
+        if (!variant.equals("classic") && !variant.equals("slim")) throw new IllegalArgumentException("invalid_skin_variant");
+        switch (provider) {
+            case "default" -> {
+                if (!target.isEmpty()) throw new IllegalArgumentException("invalid_skin_target");
+            }
+            case "mojang", "ely.by" -> {
+                if (!target.matches("[A-Za-z0-9_]{1,16}")) throw new IllegalArgumentException("invalid_skin_target");
+            }
+            case "web" -> {
+                if (target.length() > 2048 || !target.startsWith("https://") || target.matches(".*[\\s\"'].*")) {
+                    throw new IllegalArgumentException("invalid_skin_target");
+                }
+                try {
+                    URI uri = URI.create(target);
+                    if (!"https".equals(uri.getScheme()) || uri.getHost() == null) {
+                        throw new IllegalArgumentException("invalid_skin_target");
+                    }
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException("invalid_skin_target", e);
+                }
+            }
+            default -> throw new IllegalArgumentException("invalid_skin_provider");
+        }
+    }
+
+    private static boolean matches(AccountRecord record, char[] password) throws GeneralSecurityException {
+        return PasswordHasher.verify(password,
+                new PasswordHasher.EncodedPassword(record.salt, record.hash, record.iterations));
     }
 
     private boolean hasUsername(String username) {
         String canonical = canonical(username);
         return accounts.values().stream().anyMatch(record -> canonical(record.username).equals(canonical));
+    }
+
+    private Map.Entry<UUID, AccountRecord> findRecord(UUID uuid, String username, boolean offlineMode) throws IOException {
+        AccountRecord direct = accounts.get(uuid);
+        if (direct != null) return Map.entry(uuid, direct);
+        return offlineMode ? findByUsername(username) : null;
     }
 
     private Map.Entry<UUID, AccountRecord> findByUsername(String username) throws IOException {
@@ -150,6 +268,11 @@ public final class AccountStore implements AuthBackend {
 
     private static String canonical(String username) {
         return username.toLowerCase(Locale.ROOT);
+    }
+
+    private static AccountInfo info(UUID uuid, AccountRecord record) {
+        return new AccountInfo(uuid, record.username, record.authMethod, record.totpSecret != null,
+                record.createdAt, record.lastLogin, record.skinProvider, record.skinTarget, record.skinVariant);
     }
 
     private void commit(UUID uuid, AccountRecord record) throws IOException {
@@ -179,6 +302,36 @@ public final class AccountStore implements AuthBackend {
     }
 
     private record AccountData(int formatVersion, Map<String, AccountRecord> accounts) {}
+
     private record AccountRecord(String username, String salt, String hash, int iterations,
-                                 String createdAt, String lastLogin) {}
+                                 String createdAt, String lastLogin, String authMethod, String totpSecret,
+                                 String skinProvider, String skinTarget, String skinVariant) {
+        private AccountRecord {
+            authMethod = authMethod == null || authMethod.isBlank() ? "password" : authMethod;
+            totpSecret = totpSecret == null || totpSecret.isBlank() ? null : totpSecret;
+            skinProvider = skinProvider == null || skinProvider.isBlank() ? "default" : skinProvider;
+            skinTarget = skinTarget == null ? "" : skinTarget;
+            skinVariant = skinVariant == null || skinVariant.isBlank() ? "classic" : skinVariant;
+        }
+
+        private AccountRecord withLogin(String newUsername, String newLastLogin) {
+            return new AccountRecord(newUsername, salt, hash, iterations, createdAt, newLastLogin,
+                    authMethod, totpSecret, skinProvider, skinTarget, skinVariant);
+        }
+
+        private AccountRecord withPassword(PasswordHasher.EncodedPassword encoded) {
+            return new AccountRecord(username, encoded.saltBase64(), encoded.hashBase64(), encoded.iterations(),
+                    createdAt, lastLogin, authMethod, totpSecret, skinProvider, skinTarget, skinVariant);
+        }
+
+        private AccountRecord withAuth(String newAuthMethod, String newTotpSecret) {
+            return new AccountRecord(username, salt, hash, iterations, createdAt, lastLogin,
+                    newAuthMethod, newTotpSecret, skinProvider, skinTarget, skinVariant);
+        }
+
+        private AccountRecord withSkin(String newProvider, String newTarget, String newVariant) {
+            return new AccountRecord(username, salt, hash, iterations, createdAt, lastLogin,
+                    authMethod, totpSecret, newProvider, newTarget, newVariant);
+        }
+    }
 }

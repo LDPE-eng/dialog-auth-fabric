@@ -13,6 +13,8 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import java.util.concurrent.CompletionException;
+import ru.ldpe.dialogauth.AuthEventLog;
 import ru.ldpe.dialogauth.DialogAuth;
 import ru.ldpe.dialogauth.MicrosoftProfileVerifier;
 
@@ -23,23 +25,43 @@ public abstract class ServerLoginNetworkHandlerMixin {
     @Shadow private String requestedUsername;
     @Unique private boolean dialogauth$resolved;
     @Unique private boolean dialogauth$resolving;
+    @Unique private boolean dialogauth$completed;
 
     @Shadow public abstract void disconnect(Component reason);
     @Shadow protected abstract void startClientVerification(com.mojang.authlib.GameProfile profile);
 
     @Inject(method = "handleHello", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;usesAuthentication()Z"), cancellable = true)
     private void dialogauth$hybridLogin(ServerboundHelloPacket packet, CallbackInfo ci) {
-        if (!DialogAuth.isMicrosoftAuthEnabled() || dialogauth$resolved || connection.isMemoryConnection()) return;
+        if (!DialogAuth.isMicrosoftAuthEnabled() || dialogauth$resolved || dialogauth$completed
+                || connection.isMemoryConnection()) return;
         ci.cancel();
         if (dialogauth$resolving) return;
         dialogauth$resolving = true;
         MicrosoftProfileVerifier.lookup(packet.name(), packet.profileId()).whenComplete((decision, error) -> {
             var channel = ((ClientConnectionAccessorMixin) connection).dialogauth$getChannel();
             channel.eventLoop().execute(() -> {
-                if (!channel.isActive()) return;
+                if (!channel.isActive() || dialogauth$completed) return;
+                dialogauth$completed = true;
+                String ip = AuthEventLog.remoteIp(connection);
                 if (error != null) {
-                    DialogAuth.LOGGER.warn("Mojang profile lookup failed for {}: {}", packet.name(), error.getMessage());
-                    disconnect(Component.literal("Не удалось проверить Microsoft-аккаунт. Повторите подключение позже."));
+                    Throwable cause = error;
+                    while (cause instanceof CompletionException && cause.getCause() != null) {
+                        cause = cause.getCause();
+                    }
+                    String message = "Не удалось проверить Microsoft-аккаунт. Повторите подключение позже.";
+                    String detail = "microsoft_profile_verification_failed";
+                    if (cause instanceof MicrosoftProfileVerifier.LookupFailure failure) {
+                        if (failure.reason() == MicrosoftProfileVerifier.FailureReason.RATE_LIMITED) {
+                            message = "Сервис проверки Microsoft временно перегружен (HTTP 429). Повторите вход через несколько секунд.";
+                            detail = "mojang_rate_limited";
+                        } else if (failure.reason() == MicrosoftProfileVerifier.FailureReason.TEMPORARILY_UNAVAILABLE) {
+                            message = "Сервис проверки Microsoft временно недоступен. Повторите подключение позже.";
+                            detail = "mojang_temporarily_unavailable";
+                        }
+                    }
+                    DialogAuth.LOGGER.warn("Mojang profile lookup failed for {} ({}): {}", packet.name(), ip, error.getMessage());
+                    AuthEventLog.log(packet.name(), "login_failed", ip, detail);
+                    disconnect(Component.literal(message));
                     return;
                 }
                 if (decision == MicrosoftProfileVerifier.Decision.ONLINE) {

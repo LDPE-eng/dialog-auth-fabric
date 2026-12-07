@@ -158,6 +158,70 @@ class AuthServiceTest {
         }
     }
 
+    @Test void passwordLoginTransitionsThroughTotpAndRejectsBadCode() throws Exception {
+        AccountStore store = new AccountStore(directory.resolve("accounts.json"));
+        UUID uuid = UUID.randomUUID();
+        store.register(uuid, "TotpUser", "password".toCharArray(), () -> true);
+        String secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        store.updateAuthSettings(uuid, "password", true, secret, false);
+        try (var service = service(store, 1, 2)) {
+            Loop loop = new Loop();
+            var session = service.session(uuid, "TotpUser", "one", loop);
+            session.start();
+            session.submit("password", "");
+            loop.deliver();
+            assertEquals(AuthService.State.AWAITING_TOTP, session.state());
+            assertEquals(1, loop.totpDialogs);
+            assertEquals(0, loop.successes);
+            String current = TotpVerifier.generateCode(secret, java.time.Instant.now());
+            String wrong = String.format("%06d", (Integer.parseInt(current) + 1) % 1_000_000);
+            session.submit(wrong, "");
+            loop.deliver();
+            assertEquals(AuthService.State.AWAITING_TOTP, session.state());
+            assertEquals(2, loop.totpDialogs);
+            clock.addAndGet(Duration.ofSeconds(1).toNanos());
+            session.submit(TotpVerifier.generateCode(secret, java.time.Instant.now()), "");
+            loop.deliver();
+            assertEquals(AuthService.State.COMPLETE, session.state());
+            assertEquals(1, loop.successes);
+        }
+    }
+
+    @Test void microsoftTotpOnlyWorksWhenOfflineClientsAreDisabled() throws Exception {
+        AccountStore store = new AccountStore(directory.resolve("accounts.json"));
+        UUID uuid = UUID.randomUUID();
+        store.register(uuid, "MicrosoftUser", "password".toCharArray(), () -> true);
+        String secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        store.updateAuthSettings(uuid, "microsoft", true, secret, false);
+        List<String> offlineWarnings = new ArrayList<>();
+        try (var service = new AuthService(store, new RateLimiter(clock::get, 100), 1, 2,
+                errors::add, false, false, offlineWarnings::add)) {
+            Loop loop = new Loop();
+            var session = service.totpSession(uuid, "MicrosoftUser", "one", loop);
+            session.start();
+            assertEquals(AuthService.State.AWAITING_TOTP, session.state());
+            assertEquals(1, loop.totpDialogs);
+            session.submit(TotpVerifier.generateCode(secret, java.time.Instant.now()), "");
+            loop.deliver();
+            assertEquals(1, loop.successes);
+            assertTrue(offlineWarnings.isEmpty());
+        }
+    }
+
+    @Test void verifiedMicrosoftFirstLoginCanRegisterWhenOfflineClientsAreDisabled() {
+        AccountStore store = new AccountStore(directory.resolve("accounts.json"));
+        List<String> offlineWarnings = new ArrayList<>();
+        try (var service = new AuthService(store, new RateLimiter(clock::get, 100), 1, 1,
+                errors::add, false, false, offlineWarnings::add)) {
+            Loop loop = new Loop();
+            var session = service.session(UUID.randomUUID(), "FirstMicrosoft", "one", loop, true);
+            session.start();
+            assertEquals(AuthService.State.READY, session.state());
+            assertTrue(loop.registering);
+            assertTrue(offlineWarnings.isEmpty());
+        }
+    }
+
     @Test void backendErrorFailsClosedAndClearsPasswordBuffer() throws Exception {
         BlockingBackend backend = new BlockingBackend();
         backend.fail = true;
@@ -181,6 +245,7 @@ class AuthServiceTest {
         boolean timerCancelled;
         int scheduled;
         int successes;
+        int totpDialogs;
         String reason = "";
         Runnable timeout;
         void check() { assertSame(owner, Thread.currentThread()); }
@@ -192,6 +257,7 @@ class AuthServiceTest {
         }
         public boolean isOpen() { check(); return open; }
         public void dialog(boolean registering, String error) { check(); this.registering = registering; }
+        public void totpDialog(String error) { check(); totpDialogs++; }
         public void success() { check(); successes++; }
         public void disconnect(String reason) { check(); this.reason = reason; open = false; }
         void deliver() throws Exception {

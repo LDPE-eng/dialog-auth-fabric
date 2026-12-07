@@ -122,11 +122,56 @@ class WebsiteTest(unittest.TestCase):
         self.assertIn("Fingerprint ключа подписи", index)
         self.assertNotIn("{{MANUAL_REPORT}}", index)
 
+    def test_manual_report_adds_download_buttons_for_safe_manifest_urls(self):
+        application = self.site.RequestHandlerClass.application
+        manifest_path = application.manifest_path
+        manifest = json.loads(manifest_path.read_text())
+        manifest["mods"][1]["url"] = "mods/trmt-0.5.1.jar"
+        manifest_path.write_text(json.dumps(manifest))
+
+        _, _, index = self.get("/")
+
+        for url in ("custom-companion.jar", "trmt-0.5.1.jar"):
+            with self.subTest(url=url):
+                self.assertIn(f'<a class="button secondary" href="/downloads/client/mods/{url}" download>Скачать</a>', index)
+        self.assertEqual(index.count('download>Скачать</a>'), 2)
+        self.assertIn("https://example.com/mod", index)
+        self.assertIn("https://example.com/source", index)
+
+    def test_manual_report_rejects_unsafe_download_urls(self):
+        application = self.site.RequestHandlerClass.application
+        manifest_path = application.manifest_path
+        manifest = json.loads(manifest_path.read_text())
+        unsafe_urls = {
+            "unsafe-javascript": "javascript:alert(1)",
+            "unsafe-traversal": "mods/../../outside.jar",
+            "unsafe-html": 'mods/\"><script>alert(1)</script>.jar',
+        }
+        for mod_id, url in unsafe_urls.items():
+            mod = dict(manifest["mods"][1])
+            mod.update(id=mod_id, url=url)
+            manifest["mods"].append(mod)
+        manifest_path.write_text(json.dumps(manifest))
+
+        _, _, index = self.get("/")
+
+        articles = index.split('<article class="manual-mod">')
+        for mod_id, url in unsafe_urls.items():
+            with self.subTest(mod_id=mod_id):
+                article = next(part for part in articles if f"<h3>{mod_id} " in part)
+                self.assertNotIn('class="button secondary"', article)
+                self.assertNotIn("Скачать</a>", article)
+                self.assertNotIn(url, index)
+        self.assertNotIn("javascript:", index)
+        self.assertNotIn("<script>", index)
+
     def test_missing_manifest_does_not_break_download_or_reset(self):
         self.site.RequestHandlerClass.application.manifest_path = Path(self.temporary.name) / "missing.json"
         status, _, index = self.get("/")
         self.assertEqual(status, 200)
         self.assertIn("Список модов временно недоступен", index)
+        self.assertIn("Dialog Auth 1.7.0", index)
+        self.assertIn("/downloads/mods/dialog-auth-companion-1.7.0.jar", index)
         status, _, reset = self.get("/reset")
         self.assertEqual(status, 200)
         self.assertIn("Сброс пароля", reset)

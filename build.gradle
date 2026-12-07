@@ -2,7 +2,7 @@ plugins {
     id 'net.fabricmc.fabric-loom' version '1.16-SNAPSHOT'
     id 'maven-publish'
 }
-version = '1.6.0'
+version = '1.9.0'
 group = 'ru.ldpe'
 base { archivesName = 'dialog-auth' }
 repositories {
@@ -14,7 +14,51 @@ sourceSets {
         compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
         runtimeClasspath += sourceSets.main.runtimeClasspath + sourceSets.main.output
     }
+    testmod {
+        compileClasspath += sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.runtimeClasspath
+    }
 }
+loom {
+    runConfigs {
+        server {
+            runDir = 'build/isolated-server'
+        }
+    }
+}
+tasks.register('testmodJar', Jar) {
+    archiveBaseName = 'dialogauth-late-content-fixture'
+    archiveVersion = '1.0.0'
+    from sourceSets.testmod.output
+}
+tasks.register('prepareIsolatedServer') {
+    dependsOn 'companionJar', 'testmodJar'
+    doLast {
+        File runDirectory = layout.buildDirectory.dir('isolated-server').get().asFile
+        runDirectory.deleteDir()
+        new File(runDirectory, 'mods').mkdirs()
+        new File(runDirectory, 'config/dialogauth').mkdirs()
+        new File(runDirectory, 'eula.txt').text = 'eula=true\n'
+        new File(runDirectory, 'server.properties').text = 'online-mode=true\nserver-ip=127.0.0.1\nserver-port=25567\n'
+        File companion = companionJar.archiveFile.get().asFile
+        java.nio.file.Files.copy(companion.toPath(), new File(runDirectory, companion.name).toPath())
+        File fixture = testmodJar.archiveFile.get().asFile
+        java.nio.file.Files.copy(fixture.toPath(), new File(runDirectory, "mods/${fixture.name}").toPath())
+        def keys = java.security.KeyPairGenerator.getInstance('Ed25519').generateKeyPair()
+        java.nio.file.Files.write(new File(runDirectory, 'private.key').toPath(), keys.private.encoded)
+        java.nio.file.Files.write(new File(runDirectory, 'public.key').toPath(), keys.public.encoded)
+        new File(runDirectory, 'config/dialogauth/config.properties').text = """client-distribution-enabled=true
+client-companion-jar=${companion.absolutePath}
+client-required-mods=fabric-api
+client-auto-detect=true
+client-kit-path=kit
+server-id=isolated-fixture
+modpack-private-key=private.key
+modpack-public-key=public.key
+"""
+    }
+}
+tasks.named('runServer') { dependsOn prepareIsolatedServer }
 dependencies {
     minecraft 'com.mojang:minecraft:26.1.2'
     implementation 'net.fabricmc:fabric-loader:0.20.1'

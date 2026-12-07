@@ -59,7 +59,7 @@ class Application:
                     return mod["version"], "/downloads/client/" + mod["url"]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-        return "1.6.0", "/downloads/mods/dialog-auth-companion-1.6.0.jar"
+        return "1.7.0", "/downloads/mods/dialog-auth-companion-1.7.0.jar"
 
     def manual_report(self):
         if self.manifest_path is None:
@@ -74,7 +74,11 @@ class Application:
             for mod in manifest["mods"]:
                 homepage = self.safe_url(mod.get("homepage", ""))
                 sources = self.safe_url(mod.get("sources", ""))
+                download = mod.get("url", "")
                 links = []
+                if isinstance(download, str) and re.fullmatch(r"mods/[A-Za-z0-9][A-Za-z0-9._+-]*\.jar", download):
+                    href = "/downloads/client/" + download
+                    links.append(f'<a class="button secondary" href="{html.escape(href, quote=True)}" download>Скачать</a>')
                 if homepage:
                     links.append(f'<a href="{html.escape(homepage, quote=True)}" rel="noopener noreferrer">Страница проекта</a>')
                 if sources:

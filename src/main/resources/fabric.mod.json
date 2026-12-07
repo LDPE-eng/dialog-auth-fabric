@@ -3,7 +3,7 @@
   "id": "dialogauth",
   "version": "${version}",
   "name": "Dialog Auth",
-  "description": "Registration, offline encrypted login and modpack synchronization.",
+  "description": "Registration, offline encrypted login and automatic modpack synchronization.",
   "authors": ["LDPE"],
   "license": "CC0-1.0",
   "environment": "*",

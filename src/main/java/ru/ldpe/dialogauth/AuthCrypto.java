@@ -45,7 +45,7 @@ public final class AuthCrypto {
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             DataOutputStream output = new DataOutputStream(bytes);
-            output.write("DialogAuth/1".getBytes(StandardCharsets.UTF_8));
+            output.write("DialogAuth/2".getBytes(StandardCharsets.UTF_8));
             write(output, uuidBytes(sessionId));
             write(output, clientNonce);
             write(output, serverNonce);
@@ -75,27 +75,72 @@ public final class AuthCrypto {
     public static SecretKey deriveKey(PrivateKey privateKey, PublicKey peerPublic, UUID sessionId,
                                       byte[] clientNonce, byte[] serverNonce, byte[] clientPublic,
                                       byte[] serverPublic, byte[] identityPublic) throws GeneralSecurityException {
+        return deriveSessionKeys(privateKey, peerPublic, sessionId, clientNonce, serverNonce,
+                clientPublic, serverPublic, identityPublic).authKey();
+    }
+
+    public static SecretKey deriveTransportKey(PrivateKey privateKey, PublicKey peerPublic, UUID sessionId,
+                                               byte[] clientNonce, byte[] serverNonce, byte[] clientPublic,
+                                               byte[] serverPublic, byte[] identityPublic) throws GeneralSecurityException {
+        return deriveSessionKeys(privateKey, peerPublic, sessionId, clientNonce, serverNonce,
+                clientPublic, serverPublic, identityPublic).transportKey();
+    }
+
+    public static SessionKeys deriveSessionKeys(PrivateKey privateKey, PublicKey peerPublic, UUID sessionId,
+                                                byte[] clientNonce, byte[] serverNonce, byte[] clientPublic,
+                                                byte[] serverPublic, byte[] identityPublic) throws GeneralSecurityException {
         KeyAgreement agreement = KeyAgreement.getInstance("X25519");
         agreement.init(privateKey);
         agreement.doPhase(peerPublic, true);
         byte[] shared = agreement.generateSecret();
+        byte[] salt = null;
+        byte[] prk = null;
+        byte[] authKey = null;
+        byte[] transportKey = null;
         try {
-            byte[] salt = new byte[clientNonce.length + serverNonce.length];
+            byte[] transcript = handshakeTranscript(sessionId, clientNonce, serverNonce,
+                    clientPublic, serverPublic, identityPublic);
+            salt = new byte[clientNonce.length + serverNonce.length];
             System.arraycopy(clientNonce, 0, salt, 0, clientNonce.length);
             System.arraycopy(serverNonce, 0, salt, clientNonce.length, serverNonce.length);
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(salt, "HmacSHA256"));
-            byte[] prk = mac.doFinal(shared);
-            mac.init(new SecretKeySpec(prk, "HmacSHA256"));
-            byte[] info = handshakeTranscript(sessionId, clientNonce, serverNonce, clientPublic, serverPublic, identityPublic);
-            byte[] okm = mac.doFinal(info);
-            byte[] key = new byte[32];
-            System.arraycopy(okm, 0, key, 0, key.length);
-            java.util.Arrays.fill(prk, (byte) 0);
-            java.util.Arrays.fill(okm, (byte) 0);
-            return new SecretKeySpec(key, "AES");
+            prk = mac.doFinal(shared);
+            authKey = expand(prk, "auth-gcm-v2", transcript, 32);
+            transportKey = expand(prk, "transport-aes128-cfb8-v2", transcript, 16);
+            return new SessionKeys(new SecretKeySpec(authKey, "AES"), new SecretKeySpec(transportKey, "AES"), transcript);
         } finally {
             java.util.Arrays.fill(shared, (byte) 0);
+            if (salt != null) java.util.Arrays.fill(salt, (byte) 0);
+            if (prk != null) java.util.Arrays.fill(prk, (byte) 0);
+            if (authKey != null) java.util.Arrays.fill(authKey, (byte) 0);
+            if (transportKey != null) java.util.Arrays.fill(transportKey, (byte) 0);
+        }
+    }
+
+    public static byte[] transportConfirmMac(SecretKey transportKey, String label, byte[] transcript)
+            throws GeneralSecurityException {
+        byte[] prefix = (label + ":").getBytes(StandardCharsets.UTF_8);
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(transportKey);
+        mac.update(prefix);
+        return mac.doFinal(transcript);
+    }
+
+    public static boolean verifyMac(byte[] expected, byte[] actual) {
+        return MessageDigest.isEqual(expected, actual);
+    }
+
+    private static byte[] expand(byte[] prk, String label, byte[] transcript, int length) throws GeneralSecurityException {
+        byte[] prefix = (label + ":").getBytes(StandardCharsets.UTF_8);
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(prk, "HmacSHA256"));
+        mac.update(prefix);
+        byte[] okm = mac.doFinal(transcript);
+        try {
+            return java.util.Arrays.copyOf(okm, length);
+        } finally {
+            java.util.Arrays.fill(okm, (byte) 0);
         }
     }
 
@@ -159,6 +204,8 @@ public final class AuthCrypto {
         output.writeInt(value.length);
         output.write(value);
     }
+
+    public record SessionKeys(SecretKey authKey, SecretKey transportKey, byte[] transcript) {}
 
     public record Encrypted(byte[] nonce, byte[] ciphertext) {}
 }
